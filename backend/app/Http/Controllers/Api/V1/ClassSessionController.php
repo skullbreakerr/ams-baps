@@ -24,7 +24,14 @@ class ClassSessionController extends BaseApiController
         $visiblePlaces = $this->authz->visiblePlaceIds($actor);
 
         $query = ClassSession::with(['place', 'participants'])
-            ->when($visiblePlaces !== null, fn ($q) => $q->whereIn('place_id', $visiblePlaces));
+            ->when($visiblePlaces !== null, function ($q) use ($visiblePlaces) {
+                $places = Place::whereIn('id', $visiblePlaces)->get();
+                $matchingIds = ClassSession::all()
+                    ->filter(fn (ClassSession $cs) => $places->contains(fn (Place $p) => $cs->runsAtPlace($p)))
+                    ->pluck('id')
+                    ->all();
+                $q->whereIn('id', $matchingIds);
+            });
 
         if ($type = $request->input('type')) {
             if ($type === 'regular') {
@@ -43,7 +50,11 @@ class ClassSessionController extends BaseApiController
         }
 
         if ($placeFilter = $request->input('placeFilter')) {
-            $query->whereHas('place', fn ($p) => $p->where('name', $placeFilter));
+            $filterPlace = Place::where('name', $placeFilter)->first();
+            $matchingIds = $filterPlace
+                ? ClassSession::all()->filter(fn (ClassSession $cs) => $cs->runsAtPlace($filterPlace))->pluck('id')->all()
+                : [];
+            $query->whereIn('id', $matchingIds);
         }
 
         if ($statusFilter = $request->input('statusFilter')) {

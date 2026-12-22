@@ -90,25 +90,33 @@ class OccurrenceGeneratorService
         ];
     }
 
-    public function ensureOccurrenceForSessionDate(ClassSession $session, string $dateStr): SessionOccurrence
+    public function ensureOccurrenceForSessionDate(ClassSession $session, string $dateStr, ?int $placeId = null): SessionOccurrence
     {
+        $targetPlaceId = $placeId ?: $session->place_id;
+
         $existing = SessionOccurrence::where('class_session_id', $session->id)
-            ->where('session_date', $dateStr)
+            ->where('place_id', $targetPlaceId)
+            ->whereDate('session_date', $dateStr)
             ->first();
 
         if ($existing) {
             return $existing;
         }
 
-        $startTime = '07:00:00';
-        $endTime = Carbon::createFromFormat('H:i:s', $startTime)
+        $activeRule = ScheduleRule::where('class_session_id', $session->id)
+            ->where('status', 'ACTIVE')
+            ->orderBy('id')
+            ->first();
+
+        $startTime = $activeRule?->start_time ?? '07:00:00';
+        $endTime = $activeRule?->end_time ?? Carbon::createFromFormat('H:i:s', $startTime)
             ->addMinutes(max(15, (int) $session->duration_minutes))
             ->format('H:i:s');
 
         return SessionOccurrence::create([
             'class_session_id' => $session->id,
             'schedule_rule_id' => null,
-            'place_id' => $session->place_id,
+            'place_id' => $targetPlaceId,
             'session_date' => $dateStr,
             'start_time' => $startTime,
             'end_time' => $endTime,

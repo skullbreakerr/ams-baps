@@ -6,6 +6,7 @@ use App\Models\AttendanceRecord;
 use App\Models\AttendanceStatusHistory;
 use App\Models\ClassSession;
 use App\Models\Place;
+use App\Models\ScheduleRule;
 use App\Models\SessionOccurrence;
 use App\Models\User;
 use App\Services\AttendanceService;
@@ -105,16 +106,12 @@ class AttendanceController extends BaseApiController
     public function markParticipants(Request $request): JsonResponse
     {
         $actor = $this->actor($request);
-        $placeName = $request->input('place');
-        $sessionName = $request->input('session');
-        $date = $request->input('date', now()->toDateString());
+        $placeName = trim((string) $request->input('place', ''));
+        $sessionName = trim((string) $request->input('session', ''));
+        $date = substr((string) $request->input('date', now()->toDateString()), 0, 10);
 
-        $place = $placeName ? Place::where('name', $placeName)->first() : Place::first();
-        $session = $sessionName
-            ? ClassSession::where('name', $sessionName)->when($place, fn ($q) => $q->where('place_id', $place->id))->first() ?? ClassSession::where('name', $sessionName)->first()
-            : ClassSession::first();
-
-        if (! $place || ! $session) {
+        $place = $placeName !== '' ? Place::where('name', $placeName)->first() : Place::first();
+        if (! $place) {
             return $this->ok([]);
         }
 
@@ -122,18 +119,44 @@ class AttendanceController extends BaseApiController
             $this->authz->assertCanAccessPlace($actor, $place->id);
         }
 
-        $occurrence = SessionOccurrence::where('class_session_id', $session->id)
+        $session = $sessionName !== ''
+            ? ClassSession::findForPlaceAndName($place, $sessionName)
+            : ClassSession::firstForPlace($place);
+
+        if (! $session) {
+            return $this->ok([], 'No matching session found for selected place.', [
+                'session_start_time' => null,
+                'grace_minutes' => 15,
+                'late_after' => null,
+            ]);
+        }
+
+        $occurrence = SessionOccurrence::with('scheduleRule')
+            ->where('class_session_id', $session->id)
+            ->where('place_id', $place->id)
             ->whereDate('session_date', $date)
             ->first();
+
+        $activeRule = $occurrence?->scheduleRule
+            ?? ScheduleRule::where('class_session_id', $session->id)->where('status', 'ACTIVE')->orderBy('id')->first();
+
+        $startTime = $occurrence?->start_time ?? $activeRule?->start_time ?? '07:00:00';
+        $graceMinutes = (int) ($activeRule?->grace_minutes ?? 15);
+        $tz = $place->timezone ?? 'Asia/Kolkata';
+        $lateAfter = \Carbon\Carbon::parse($date.' '.$startTime, $tz)->addMinutes($graceMinutes)->format('H:i');
 
         $existingByUser = $occurrence
             ? AttendanceRecord::where('session_occurrence_id', $occurrence->id)->get()->keyBy('user_id')
             : collect();
 
+        // Problem 1 fix: Strict AND check — user must be actively assigned to THIS Place AND enrolled in THIS Class Session (effective on $date)
         $users = User::where('status', 'ACTIVE')
-            ->where(function ($q) use ($place, $session) {
-                $q->whereHas('placeAssignments', fn ($pa) => $pa->where('place_id', $place->id)->where('is_active', true))
-                    ->orWhereHas('sessionParticipants', fn ($sp) => $sp->where('class_session_id', $session->id)->where('status', 'ACTIVE'));
+            ->whereHas('placeAssignments', fn ($pa) => $pa->where('place_id', $place->id)->where('is_active', true))
+            ->whereHas('sessionParticipants', function ($sp) use ($session, $date) {
+                $sp->where('class_session_id', $session->id)
+                    ->where('status', 'ACTIVE')
+                    ->whereDate('effective_from', '<=', $date)
+                    ->where(fn ($q) => $q->whereNull('effective_until')->orWhereDate('effective_until', '>=', $date));
             })
             ->orderBy('name')
             ->get();
@@ -146,17 +169,23 @@ class AttendanceController extends BaseApiController
                 'user_id' => $u->id,
                 'id_syntax' => $u->user_code,
                 'name' => $u->name,
-                'code' => $u->user_code,
+                'code' => $u->member_code ?: $u->user_code,
                 'place' => $place->name,
                 'session' => $session->name,
                 'date' => $date,
-                'status' => $rec?->status ?? 'PRESENT',
-                'check_in_time' => $rec?->check_in_time ? substr((string) $rec->check_in_time, 0, 5) : '07:05',
+                'status' => $rec?->status ?? '',
+                'is_saved' => $rec !== null,
+                'check_in_time' => $rec?->check_in_time ? substr((string) $rec->check_in_time, 0, 5) : '',
                 'remarks' => $rec?->remarks ?? '',
             ];
         })->values();
 
-        return $this->ok($rows);
+        return $this->ok($rows, 'Success', [
+            'session_start_time' => substr((string) $startTime, 0, 5),
+            'grace_minutes' => $graceMinutes,
+            'late_after' => $lateAfter,
+            'place_timezone' => $tz,
+        ]);
     }
 
     public function storeManual(Request $request): JsonResponse
@@ -177,16 +206,16 @@ class AttendanceController extends BaseApiController
         ]);
 
         if (! empty($validated['session_occurrence_id'])) {
-            $occurrence = SessionOccurrence::with('place', 'classSession')->findOrFail($validated['session_occurrence_id']);
+            $occurrence = SessionOccurrence::with('place', 'classSession', 'scheduleRule')->findOrFail($validated['session_occurrence_id']);
         } else {
-            $place = Place::where('name', $validated['place'] ?? '')->first();
-            $session = ClassSession::where('name', $validated['session'] ?? '')
-                ->when($place, fn ($q) => $q->where('place_id', $place->id))
-                ->first() ?? ClassSession::where('name', $validated['session'] ?? '')->firstOrFail();
+            $place = Place::where('name', $validated['place'] ?? '')->firstOrFail();
+            $session = ClassSession::findForPlaceAndName($place, $validated['session'] ?? '')
+                ?? abort(404, 'Session not found for selected place.');
 
             $occurrence = $this->generator->ensureOccurrenceForSessionDate(
                 $session,
-                $validated['date'] ?? now()->toDateString()
+                $validated['date'] ?? now()->toDateString(),
+                $place->id
             );
         }
 

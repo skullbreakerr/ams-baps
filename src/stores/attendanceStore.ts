@@ -140,6 +140,12 @@ export interface SessionRecord {
   groups: SessionGroupRow[];
 }
 
+export function sessionAppliesToPlace(session: SessionRecord, placeName?: string): boolean {
+  if (!placeName) return true;
+  if ((session.place || "").toLowerCase() === placeName.toLowerCase()) return true;
+  return Array.isArray(session.groups) && session.groups.some((g) => (g.place_name || "").toLowerCase() === placeName.toLowerCase());
+}
+
 export interface ScheduleSlotRow {
   uuid?: string;
   weekday: string;
@@ -262,6 +268,8 @@ export interface MarkParticipantRow {
   session: string;
   date: string;
   status: string;
+  is_saved?: boolean;
+  is_dirty?: boolean;
   check_in_time: string;
   remarks: string;
 }
@@ -588,16 +596,76 @@ export const useAttendanceStore = defineStore("attendanceStore", () => {
     }
   }
 
+  const markSessionMeta = ref<{
+    session_start_time?: string | null;
+    grace_minutes?: number;
+    late_after?: string | null;
+    place_timezone?: string;
+  }>({});
+
   async function fetchMarkParticipants(place: string, session: string, date: string) {
     loading.value = true;
     try {
       await ensureReferenceOptions();
       const { data } = await ApiService.query("attendance/mark-participants", { place, session, date });
       allMarkParticipants.value = data?.data || [];
+      markSessionMeta.value = data?.meta || {};
       return allMarkParticipants.value;
     } catch (err) {
       ElNotification.error({ title: "Error", message: extractApiError(err, "Failed to load participants") });
       return [];
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function createQuickMember(payload: {
+    name: string;
+    email?: string;
+    phone?: string;
+    primary_place: string;
+    session_name: string;
+    manager_id?: number | null;
+    effective_from?: string;
+  }): Promise<UserRecord | null> {
+    loading.value = true;
+    try {
+      const body = {
+        name: payload.name,
+        email: payload.email || null,
+        phone: payload.phone || null,
+        role: "MEMBER",
+        access_type: "Member",
+        self_attendance_allowed: true,
+        status: "ACTIVE",
+        primary_place: payload.primary_place,
+        session_name: payload.session_name,
+        effective_from: payload.effective_from || null,
+        manager_id: payload.manager_id || null,
+        assignments: [
+          {
+            place_uuid: payload.primary_place,
+            session_uuid: payload.session_name,
+            access_level: "Member",
+            can_mark: false,
+            remarks: "Added during attendance marking",
+          },
+        ],
+      };
+      const { data } = await ApiService.post("users", body);
+      if (data?.success && data?.data) {
+        const created = data.data as UserRecord;
+        allUsers.value = [...allUsers.value, created];
+        ElNotification.success({
+          title: "Member Added",
+          message: `${created.name} added to ${payload.primary_place} · ${payload.session_name}.`,
+        });
+        return created;
+      }
+      return null;
+    } catch (err) {
+      ElNotification.error({ title: "Error", message: extractApiError(err, "Failed to add member") });
+      return null;
     } finally {
       loading.value = false;
     }
@@ -986,7 +1054,7 @@ export const useAttendanceStore = defineStore("attendanceStore", () => {
     session: string,
     date: string,
     rows: MarkParticipantRow[]
-  ) {
+  ): Promise<boolean> {
     loading.value = true;
     try {
       const entries = rows.map((r) => ({
@@ -1007,8 +1075,10 @@ export const useAttendanceStore = defineStore("attendanceStore", () => {
         title: "Attendance Saved",
         message: data?.message || `Saved attendance for ${rows.length} participants.`,
       });
+      return true;
     } catch (err) {
       ElNotification.error({ title: "Error", message: extractApiError(err, "Failed to save attendance") });
+      return false;
     } finally {
       loading.value = false;
     }
@@ -1355,6 +1425,8 @@ export const useAttendanceStore = defineStore("attendanceStore", () => {
     fetchApprovals,
     fetchReports,
     fetchMarkParticipants,
+    markSessionMeta,
+    createQuickMember,
     addUser,
     updateUser,
     deleteUser,

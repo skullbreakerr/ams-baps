@@ -7,6 +7,7 @@ use App\Models\AttendanceRecord;
 use App\Models\AttendanceStatusHistory;
 use App\Models\Holiday;
 use App\Models\PlaceAssignment;
+use App\Models\ScheduleRule;
 use App\Models\SessionOccurrence;
 use App\Models\SessionParticipant;
 use App\Models\User;
@@ -32,17 +33,57 @@ class AttendanceService
         ?Request $request = null
     ): array {
         $this->authz->assertCanMarkAttendance($actor, $occurrence);
+        $occurrence->loadMissing(['place', 'classSession', 'scheduleRule']);
 
-        return DB::transaction(function () use ($actor, $occurrence, $entries, $request) {
+        $timezone = $occurrence->place?->timezone ?? 'Asia/Kolkata';
+        $occDate = $occurrence->session_date->toDateString();
+        $graceMinutes = (int) (
+            $occurrence->scheduleRule?->grace_minutes
+            ?? ScheduleRule::where('class_session_id', $occurrence->class_session_id)
+                ->where('status', 'ACTIVE')
+                ->orderBy('id')
+                ->value('grace_minutes')
+            ?? 15
+        );
+        $startTime = $occurrence->start_time ?: '07:00:00';
+        $lateCutoff = Carbon::parse($occDate.' '.$startTime, $timezone)->addMinutes($graceMinutes);
+        $nowTz = Carbon::now($timezone);
+
+        return DB::transaction(function () use ($actor, $occurrence, $entries, $request, $timezone, $occDate, $lateCutoff, $nowTz) {
             $saved = [];
             $now = now();
 
             foreach ($entries as $entry) {
                 $userId = (int) $entry['user_id'];
-                $newStatus = strtoupper($entry['status']);
+                $requestedStatus = strtoupper($entry['status']);
                 $checkInTime = $entry['check_in_time'] ?? null;
                 $remarks = $entry['remarks'] ?? null;
-                $clockInAt = in_array($newStatus, ['PRESENT', 'LATE'], true) ? $now : null;
+
+                $newStatus = $requestedStatus;
+                $clockInAt = null;
+
+                if (in_array($requestedStatus, ['PRESENT', 'LATE'], true)) {
+                    $checkInMoment = null;
+
+                    if (! empty($checkInTime)) {
+                        $checkInMoment = Carbon::parse($occDate.' '.$checkInTime, $timezone);
+                    } elseif ($occDate === $nowTz->toDateString()) {
+                        // Auto-capture current check-in time for live session when coordinator marks PRESENT
+                        $checkInMoment = $nowTz->copy();
+                        $checkInTime = $checkInMoment->format('H:i:s');
+                    }
+
+                    // Problem 3 business logic: auto-mark LATE if checked in past session start_time + grace_minutes
+                    if ($requestedStatus === 'PRESENT' && $checkInMoment !== null && $checkInMoment->gt($lateCutoff)) {
+                        $newStatus = 'LATE';
+                    }
+
+                    $clockInAt = $checkInMoment ? $checkInMoment->copy()->utc() : $now;
+                } else {
+                    // ABSENT or LEAVE -> clear check-in times
+                    $checkInTime = null;
+                    $clockInAt = null;
+                }
 
                 $existing = AttendanceRecord::where('session_occurrence_id', $occurrence->id)
                     ->where('user_id', $userId)
@@ -58,7 +99,7 @@ class AttendanceService
                         'status' => $newStatus,
                         'requested_status' => null,
                         'approval_status' => 'NOT_REQUIRED',
-                        'check_in_time' => $checkInTime ?: $existing->check_in_time,
+                        'check_in_time' => $checkInTime,
                         'marked_at' => $now,
                         'clock_in_at' => $clockInAt,
                         'marked_by' => $actor->id,

@@ -212,7 +212,7 @@
                     type="button"
                     data-bs-toggle="modal"
                     data-bs-target="#kt_modal_update_user"
-                    @click="selectedUser = user"
+                    @click="selectedUser = { ...user, assignments: (user.assignments || []).map((a) => ({ ...a })) }"
                   >
                     <KTIcon
                       icon-name="pencil"

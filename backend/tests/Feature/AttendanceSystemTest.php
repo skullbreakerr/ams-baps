@@ -619,4 +619,250 @@ class AttendanceSystemTest extends TestCase
             ->assertStatus(200);
         $this->assertCount(5, $memRecords->json('data'));
     }
+
+    public function test_mark_participants_strictly_requires_both_place_and_session_and_user_reassignment_persists(): void
+    {
+        // Create session in Place B with the SAME name as Place A's session to verify zero cross-place leakage
+        $sessionB = ClassSession::create([
+            'session_code' => 'SES-B',
+            'place_id' => $this->placeB->id,
+            'name' => $this->sessionA->name,
+            'category' => 'Regular',
+            'duration_minutes' => 90,
+            'frequency' => 'Daily',
+            'self_checkin_allowed' => true,
+            'status' => 'ACTIVE',
+        ]);
+
+        // Place-only user assigned to Place B without Session enrollment
+        $roles = Role::pluck('id', 'name');
+        $placeOnlyUser = User::create([
+            'user_code' => 'T-MEM-2',
+            'name' => 'PlaceB Only Member',
+            'email' => 'placebonly@test.org',
+            'password' => Hash::make('Secret@123'),
+            'access_type' => 'Member',
+            'self_attendance_allowed' => true,
+            'status' => 'ACTIVE',
+        ]);
+        $placeOnlyUser->roles()->sync([$roles['MEMBER']]);
+        PlaceAssignment::create(['place_id' => $this->placeB->id, 'user_id' => $placeOnlyUser->id, 'assignment_type' => 'MEMBER', 'can_approve' => false, 'is_active' => true]);
+
+        $today = now('Asia/Kolkata')->toDateString();
+
+        // Place A + Session A -> returns ONLY $this->member
+        $resA = $this->actingAs($this->admin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place A&session={$this->sessionA->name}&date={$today}")
+            ->assertStatus(200);
+        $this->assertEquals([$this->member->id], collect($resA->json('data'))->pluck('user_id')->all());
+        $this->assertEquals('', $resA->json('data.0.status'));
+        $this->assertFalse((bool) $resA->json('data.0.is_saved'));
+
+        // Place B + same session name -> MUST be empty (must NOT leak $this->member from Place A or $placeOnlyUser without Session B)
+        $resBEmpty = $this->actingAs($this->admin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place B&session={$this->sessionA->name}&date={$today}")
+            ->assertStatus(200);
+        $this->assertCount(0, $resBEmpty->json('data'));
+
+        // Reassign $this->member via People update endpoint from Place A + Session A -> Place B + Session B
+        $updateRes = $this->actingAs($this->admin, 'sanctum')
+            ->putJson("/api/v1/users/{$this->member->id}", [
+                'name' => $this->member->name,
+                'email' => $this->member->email,
+                'role' => 'MEMBER',
+                'access_type' => 'Member',
+                'status' => 'ACTIVE',
+                'primary_place' => 'Place B',
+                'assignments' => [
+                    [
+                        'place_uuid' => 'Place B',
+                        'session_uuid' => $sessionB->name,
+                        'access_level' => 'Member',
+                        'can_mark' => false,
+                    ],
+                ],
+            ])->assertStatus(200)
+            ->assertJsonPath('data.primary_place', 'Place B')
+            ->assertJsonPath('data.assignments.0.place_uuid', 'Place B')
+            ->assertJsonPath('data.assignments.0.session_uuid', $sessionB->name);
+
+        $this->assertDatabaseHas('place_assignments', [
+            'user_id' => $this->member->id,
+            'place_id' => $this->placeB->id,
+            'is_active' => true,
+        ]);
+        $this->assertDatabaseHas('place_assignments', [
+            'user_id' => $this->member->id,
+            'place_id' => $this->placeA->id,
+            'is_active' => false,
+        ]);
+        $this->assertDatabaseHas('session_participants', [
+            'user_id' => $this->member->id,
+            'class_session_id' => $sessionB->id,
+            'status' => 'ACTIVE',
+        ]);
+        $this->assertDatabaseHas('session_participants', [
+            'user_id' => $this->member->id,
+            'class_session_id' => $this->sessionA->id,
+            'status' => 'INACTIVE',
+        ]);
+
+        // Now Place B + Session B returns $this->member, and Place A returns empty!
+        $resBAfter = $this->actingAs($this->admin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place B&session={$sessionB->name}&date={$today}")
+            ->assertStatus(200);
+        $this->assertEquals([$this->member->id], collect($resBAfter->json('data'))->pluck('user_id')->all());
+
+        $resAAfter = $this->actingAs($this->admin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place A&session={$this->sessionA->name}&date={$today}")
+            ->assertStatus(200);
+        $this->assertCount(0, $resAAfter->json('data'));
+    }
+
+    public function test_mark_manual_auto_evaluates_late_and_quick_add_member_flow(): void
+    {
+        $today = now('Asia/Kolkata')->toDateString();
+
+        ScheduleRule::create([
+            'rule_code' => 'R-GRACE',
+            'rule_name' => 'Grace Cutoff Rule',
+            'class_session_id' => $this->sessionA->id,
+            'weekday' => now('Asia/Kolkata')->dayOfWeekIso,
+            'start_time' => '08:00:00',
+            'end_time' => '09:30:00',
+            'grace_minutes' => 15,
+            'effective_from' => $today,
+            'auto_generate' => false,
+            'status' => 'ACTIVE',
+        ]);
+
+        // Add a second real member quickly (replacing walk-ins) for Place A + Session A
+        $quickAdd = $this->actingAs($this->subAdmin, 'sanctum')
+            ->postJson('/api/v1/users', [
+                'name' => 'Quick Added Member',
+                'email' => 'quickmember@test.org',
+                'role' => 'MEMBER',
+                'access_type' => 'Member',
+                'primary_place' => 'Place A',
+                'session_name' => $this->sessionA->name,
+                'effective_from' => $today,
+                'manager_id' => $this->subAdmin->id,
+            ])->assertStatus(201);
+
+        $newMemberId = $quickAdd->json('data.id');
+
+        $occurrence = SessionOccurrence::create([
+            'class_session_id' => $this->sessionA->id,
+            'place_id' => $this->placeA->id,
+            'session_date' => $today,
+            'start_time' => '08:00:00',
+            'end_time' => '09:30:00',
+            'status' => 'SCHEDULED',
+        ]);
+
+        // Coordinator clicks PRESENT: Member 1 at 08:10 (on time within 15m grace -> PRESENT), Member 2 at 08:22 (past 08:15 -> auto LATE)
+        $this->actingAs($this->subAdmin, 'sanctum')
+            ->postJson('/api/v1/attendance/manual', [
+                'session_occurrence_id' => $occurrence->id,
+                'entries' => [
+                    [
+                        'user_id' => $this->member->id,
+                        'status' => 'PRESENT',
+                        'check_in_time' => '08:10:00',
+                    ],
+                    [
+                        'user_id' => $newMemberId,
+                        'status' => 'PRESENT',
+                        'check_in_time' => '08:22:00',
+                    ],
+                ],
+            ])->assertStatus(201);
+
+        $this->assertDatabaseHas('attendance_records', [
+            'session_occurrence_id' => $occurrence->id,
+            'user_id' => $this->member->id,
+            'status' => 'PRESENT',
+            'check_in_time' => '08:10:00',
+        ]);
+
+        $this->assertDatabaseHas('attendance_records', [
+            'session_occurrence_id' => $occurrence->id,
+            'user_id' => $newMemberId,
+            'status' => 'LATE',
+            'check_in_time' => '08:22:00',
+        ]);
+    }
+
+    public function test_session_with_secondary_group_place_works_for_user_assignment_and_mark_attendance(): void
+    {
+        // Session B has Place B as primary place, AND serves Place A via groups_meta
+        $sessionB = ClassSession::create([
+            'session_code' => 'SES-MULTI',
+            'place_id' => $this->placeB->id,
+            'name' => 'Evening Youth Sabha',
+            'category' => 'Regular',
+            'duration_minutes' => 90,
+            'frequency' => 'Weekly',
+            'self_checkin_allowed' => true,
+            'status' => 'ACTIVE',
+            'groups_meta' => [
+                ['group_name' => 'Place A Batch', 'place_name' => 'Place A', 'target_count' => 20, 'status' => 'ACTIVE'],
+            ],
+        ]);
+
+        // Reassign $this->member to Place A + Evening Youth Sabha
+        $updateRes = $this->actingAs($this->admin, 'sanctum')
+            ->putJson("/api/v1/users/{$this->member->id}", [
+                'name' => $this->member->name,
+                'email' => $this->member->email,
+                'role' => 'MEMBER',
+                'access_type' => 'Member',
+                'status' => 'ACTIVE',
+                'primary_place' => 'Place A',
+                'assignments' => [
+                    [
+                        'place_uuid' => 'Place A',
+                        'session_uuid' => 'Evening Youth Sabha',
+                        'access_level' => 'Member',
+                        'can_mark' => false,
+                    ],
+                ],
+            ])->assertStatus(200)
+            ->assertJsonPath('data.assignments.0.place_uuid', 'Place A')
+            ->assertJsonPath('data.assignments.0.session_uuid', 'Evening Youth Sabha');
+
+        $today = now('Asia/Kolkata')->toDateString();
+
+        // Mark-participants for Place A + Evening Youth Sabha returns $this->member
+        $resA = $this->actingAs($this->subAdmin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place A&session=Evening Youth Sabha&date={$today}")
+            ->assertStatus(200);
+        $this->assertEquals([$this->member->id], collect($resA->json('data'))->pluck('user_id')->all());
+
+        // Mark-participants for Place B + Evening Youth Sabha does NOT leak $this->member (belongs to Place A)
+        $resB = $this->actingAs($this->admin, 'sanctum')
+            ->getJson("/api/v1/attendance/mark-participants?place=Place B&session=Evening Youth Sabha&date={$today}")
+            ->assertStatus(200);
+        $this->assertCount(0, $resB->json('data'));
+
+        // Sub-admin of Place A can submit manual attendance for Place A + Evening Youth Sabha
+        $this->actingAs($this->subAdmin, 'sanctum')
+            ->postJson('/api/v1/attendance/manual', [
+                'place' => 'Place A',
+                'session' => 'Evening Youth Sabha',
+                'date' => $today,
+                'entries' => [
+                    [
+                        'user_id' => $this->member->id,
+                        'status' => 'PRESENT',
+                        'check_in_time' => '07:05:00',
+                    ],
+                ],
+            ])->assertStatus(201);
+
+        $this->assertDatabaseHas('session_occurrences', [
+            'class_session_id' => $sessionB->id,
+            'place_id' => $this->placeA->id,
+        ]);
+    }
 }

@@ -225,7 +225,7 @@
                         v-model="scope.row.place_uuid"
                         filterable
                         :popper-options="{ strategy: 'fixed' }"
-                        @change="(val) => handleForAllInput('place_uuid', val, scope.$index, scope.row)"
+                        @change="(val) => handlePlaceChange(val, scope.$index, scope.row)"
                         placeholder="Select Place"
                       >
                         <el-option v-for="item in attendanceStore.getAllPlaces" :key="item.uuid" :value="item.name" :label="item.name" />
@@ -246,11 +246,17 @@
                       <el-select
                         v-model="scope.row.session_uuid"
                         filterable
+                        clearable
                         :popper-options="{ strategy: 'fixed' }"
                         @change="(val) => handleForAllInput('session_uuid', val, scope.$index, scope.row)"
                         placeholder="Select Session"
                       >
-                        <el-option v-for="item in attendanceStore.getAllSessions" :key="item.uuid" :value="item.name" :label="item.name" />
+                        <el-option
+                          v-for="item in sessionsForPlace(scope.row.place_uuid)"
+                          :key="item.uuid"
+                          :value="item.name"
+                          :label="item.name"
+                        />
                       </el-select>
                     </template>
                   </el-table-column>
@@ -370,7 +376,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { hideModal } from "@/core/helpers/modal";
-import { useAttendanceStore, type UserAssignmentRow } from "@/stores/attendanceStore";
+import { sessionAppliesToPlace, useAttendanceStore, type UserAssignmentRow } from "@/stores/attendanceStore";
 import { ENTITY_STATUS_OPTIONS, USER_ROLES } from "@/core/data/attendanceConstants";
 
 const emit = defineEmits<{ (e: "submit"): void }>();
@@ -418,8 +424,30 @@ const addUserModal = ref<HTMLElement | null>(null);
 
 const attendanceStore = useAttendanceStore();
 
+const sessionsForPlace = (placeName?: string) => {
+  if (!placeName) return attendanceStore.getAllSessions;
+  return attendanceStore.getAllSessions.filter((s) => sessionAppliesToPlace(s, placeName));
+};
+
+const handlePlaceChange = (val: string, index: number, row: any) => {
+  handleForAllInput("place_uuid", val, index, row);
+  const applyRows = sameForAll.value.place_uuid ? rows.value : [row];
+  const validSessions = sessionsForPlace(val);
+  applyRows.forEach((r: any) => {
+    if (!validSessions.some((s) => s.name === r.session_uuid)) {
+      r.session_uuid = validSessions[0]?.name || "";
+    }
+  });
+};
+
 const addSingleRow = () => {
-  rows.value.push(structuredClone(DefaultRowsValue[0]));
+  const defaultPlace = formData.value.primary_place || attendanceStore.getAllPlaces[0]?.name || "Main Centre";
+  const defaultSession = sessionsForPlace(defaultPlace)[0]?.name || "";
+  rows.value.push({
+    ...DefaultRowsValue[0],
+    place_uuid: defaultPlace,
+    session_uuid: defaultSession,
+  });
 };
 
 const removeRow = (index: number) => {
@@ -462,9 +490,13 @@ const closeModal = () => {
 };
 
 const submit = async () => {
+  const cleanRows = rows.value.map((r) => ({ ...r }));
+  if (cleanRows.length > 0 && cleanRows[0].place_uuid) {
+    formData.value.primary_place = cleanRows[0].place_uuid;
+  }
   const payload = {
-    formData: formData.value,
-    rows: rows.value,
+    formData: { ...formData.value },
+    rows: cleanRows,
   };
   await attendanceStore.addUser(payload, closeModal, emit, loading);
 };
